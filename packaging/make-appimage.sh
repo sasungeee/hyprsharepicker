@@ -35,4 +35,7 @@ export APPIMAGE_EXTRACT_AND_RUN=1
     --output appimage
 
 chmod +x "$LDAI_OUTPUT"
-sha256sum "$LDAI_OUTPUT" >"$LDAI_OUTPUT.sha256"
+(
+    cd -- "$output_dir"
+    sha256sum "$(basename -- "$LDAI_OUTPUT")" >"$(basename -- "$LDAI_OUTPUT").sha256"
+)
