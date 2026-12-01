@@ -6,6 +6,7 @@
 #include "ext-workspace-v1-client.h"
 #include "hyprland-toplevel-mapping-v1-client.h"
 #include "hyprland-workspace-image-capture-source-v1-client.h"
+#include "xdg-output-unstable-v1-client.h"
 
 #include <algorithm>
 #include <array>
@@ -36,6 +37,9 @@ struct Output {
     wl_output* proxy;
     std::string name;
     std::string description;
+    zxdg_output_v1* logicalOutput = nullptr;
+    MonitorGeometry geometry{};
+    bool hasPosition = false;
 };
 
 struct WorkspaceGroup {
@@ -289,6 +293,7 @@ struct Capture::Connection {
     ext_workspace_manager_v1* workspaceList = nullptr;
     ext_foreign_toplevel_list_v1* windowList = nullptr;
     hyprland_toplevel_mapping_manager_v1* mapping = nullptr;
+    zxdg_output_manager_v1* outputManager = nullptr;
     std::map<uint32_t, Output> outputs;
     std::map<ext_workspace_handle_v1*, std::string> workspaces;
     std::map<ext_workspace_group_handle_v1*, WorkspaceGroup> groups;
@@ -298,6 +303,27 @@ struct Capture::Connection {
     template<typename T>
     T* bind(uint32_t id, const wl_interface& interface, uint32_t version = 1) {
         return static_cast<T*>(wl_registry_bind(registry, id, &interface, version));
+    }
+
+    void addLogicalOutput(Output& output) {
+        output.logicalOutput = zxdg_output_manager_v1_get_xdg_output(outputManager, output.proxy);
+        static constexpr zxdg_output_v1_listener listener{
+            .logical_position = [](void* data, auto*, int32_t x, int32_t y) {
+                auto& output = *static_cast<Output*>(data);
+                output.geometry.x = x;
+                output.geometry.y = y;
+                output.hasPosition = true;
+            },
+            .logical_size = [](void* data, auto*, int32_t width, int32_t height) {
+                auto& geometry = static_cast<Output*>(data)->geometry;
+                geometry.width = width;
+                geometry.height = height;
+            },
+            .done = [](void*, auto*) {},
+            .name = [](void*, auto*, const char*) {},
+            .description = [](void*, auto*, const char*) {},
+        };
+        zxdg_output_v1_add_listener(output.logicalOutput, &listener, &output);
     }
 
     void addOutput(uint32_t id) {
@@ -312,6 +338,8 @@ struct Capture::Connection {
             .description = [](void* data, auto*, const char* description) { static_cast<Output*>(data)->description = description; },
         };
         wl_output_add_listener(output, &listener, &data);
+        if (outputManager)
+            addLogicalOutput(data);
     }
 
     void addWindow(ext_foreign_toplevel_handle_v1* handle) {
@@ -402,6 +430,11 @@ struct Capture::Connection {
                     self.shm = self.bind<wl_shm>(id, wl_shm_interface);
                 else if (name == wl_output_interface.name && version >= 4)
                     self.addOutput(id);
+                else if (name == zxdg_output_manager_v1_interface.name) {
+                    self.outputManager = self.bind<zxdg_output_manager_v1>(id, zxdg_output_manager_v1_interface, std::min(version, 3u));
+                    for (auto& [_, output] : self.outputs)
+                        self.addLogicalOutput(output);
+                }
                 else if (name == ext_image_copy_capture_manager_v1_interface.name)
                     self.copy = self.bind<ext_image_copy_capture_manager_v1>(id, ext_image_copy_capture_manager_v1_interface);
                 else if (name == ext_output_image_capture_source_manager_v1_interface.name)
@@ -435,6 +468,8 @@ struct Capture::Connection {
                 if (auto output = self.outputs.find(id); output != self.outputs.end()) {
                     for (auto& [_, group] : self.groups)
                         group.outputs.erase(output->second.proxy);
+                    if (output->second.logicalOutput)
+                        zxdg_output_v1_destroy(output->second.logicalOutput);
                     wl_output_release(output->second.proxy);
                     self.outputs.erase(output);
                 }
@@ -451,8 +486,11 @@ struct Capture::Connection {
         previews.clear();
         // This socket belongs exclusively to the preview subsystem. Disconnect
         // releases its server-side resources, including unfinished captures.
-        for (const auto& [_, output] : outputs)
+        for (const auto& [_, output] : outputs) {
+            if (output.logicalOutput)
+                zxdg_output_v1_destroy(output.logicalOutput);
             wl_output_destroy(output.proxy);
+        }
         for (const auto& [handle, window] : windows) {
             if (window.mapping)
                 wl_proxy_destroy(reinterpret_cast<wl_proxy*>(window.mapping));
@@ -466,7 +504,7 @@ struct Capture::Connection {
                             reinterpret_cast<wl_proxy*>(copy), reinterpret_cast<wl_proxy*>(outputSource),
                             reinterpret_cast<wl_proxy*>(toplevelSource), reinterpret_cast<wl_proxy*>(workspaceSource),
                             reinterpret_cast<wl_proxy*>(workspaceList), reinterpret_cast<wl_proxy*>(windowList),
-                            reinterpret_cast<wl_proxy*>(mapping)}) {
+                            reinterpret_cast<wl_proxy*>(mapping), reinterpret_cast<wl_proxy*>(outputManager)}) {
             if (proxy)
                 wl_proxy_destroy(proxy);
         }
@@ -573,5 +611,12 @@ std::vector<Source> Capture::desktopSources() const {
         if (!name.empty() && name.find_first_of("\r\n") == name.npos)
             sources.push_back({Kind::Workspace, name, {}, "workspace:" + name, 0, {}});
     return sources;
+}
+
+std::optional<MonitorGeometry> Capture::monitorGeometry(std::string_view name) const {
+    for (const auto& [_, output] : connection->outputs)
+        if (output.name == name && output.hasPosition && output.geometry.width > 0 && output.geometry.height > 0)
+            return output.geometry;
+    return std::nullopt;
 }
 }

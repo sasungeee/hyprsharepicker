@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string_view>
 #include <sys/mman.h>
@@ -128,7 +129,7 @@ class Picker {
         window->m_events.mouseButton.listenStatic([this](Input::eMouseButton button, bool down) {
             if (button == Input::MOUSE_BUTTON_LEFT && down) {
                 stopScrolling();
-                selectAtCursor();
+                selectAtCursor(window->cursorPos());
             }
         });
         if (const int fd = capture.fd(); fd >= 0)
@@ -161,6 +162,8 @@ class Picker {
     std::vector<const Source*> choices;
     std::vector<CSharedPointer<CRowLayoutElement>> rows;
     std::vector<CSharedPointer<CRectangleElement>> cards;
+    std::vector<CBox> monitorBoxes;
+    CSharedPointer<CNullElement> monitorCanvas;
     std::optional<size_t> selected;
     size_t tab = MonitorTab;
     bool choosingRegion = false;
@@ -248,10 +251,62 @@ class Picker {
         element->setPositionFlag(IElement::HT_POSITION_FLAG_CENTER, true);
     }
 
+    std::vector<CBox> monitorLayout() const {
+        std::vector<CBox> boxes;
+        if (tab != MonitorTab || choices.size() < 2)
+            return boxes;
+        for (const auto* choice : choices) {
+            const auto geometry = capture.monitorGeometry(choice->name);
+            if (!geometry)
+                return {};
+            const CBox box{Vector2D{geometry->x, geometry->y}, Vector2D{geometry->width, geometry->height}};
+            // Use the grid for overlapping outputs so every card remains clickable.
+            if (std::ranges::any_of(boxes, [&](const CBox& other) { return !box.intersection(other).empty(); }))
+                return {};
+            boxes.push_back(box);
+        }
+        return boxes;
+    }
+
+    void buildMonitorLayout() {
+        auto topLeft = monitorBoxes.front().pos();
+        auto bottomRight = monitorBoxes.front().extent();
+        for (const auto& box : monitorBoxes) {
+            topLeft = {std::min(topLeft.x, box.x), std::min(topLeft.y, box.y)};
+            bottomRight = bottomRight.getComponentMax(box.extent());
+        }
+
+        monitorCanvas = CNullBuilder::begin()->size(full())->commence();
+        for (size_t index = 0; index < choices.size(); ++index) {
+            auto card = makeCard(index, {Absolute, Absolute, {1, 1}});
+            card->setPositionMode(IElement::HT_POSITION_ABSOLUTE);
+            monitorCanvas->addChild(card);
+        }
+        monitorCanvas->setRepositioned([this, topLeft, extent = bottomRight - topLeft, previousSize = Vector2D{}]() mutable {
+            const auto size = monitorCanvas->size();
+            if (size == previousSize || size.x <= 0 || size.y <= 0)
+                return;
+            previousSize = size;
+            const double scale = std::min(size.x / extent.x, size.y / extent.y);
+            const auto offset = (size - extent * scale) / 2;
+            for (size_t index = 0; index < cards.size(); ++index) {
+                const auto& box = monitorBoxes[index];
+                const auto cardSize = box.size() * scale;
+                const double inset = std::min({4.0, cardSize.x / 4, cardSize.y / 4});
+                const Vector2D padding{inset, inset};
+                cards[index]->setAbsolutePosition(offset + (box.pos() - topLeft) * scale + padding);
+                cards[index]->rebuild()->size({Absolute, Absolute, cardSize - padding * 2})->commence();
+            }
+        });
+        scroll->addChild(monitorCanvas);
+    }
+
     void buildChoices() {
         stopScrolling();
         capture.clear();
         scroll->clearChildren();
+        monitorCanvas.reset();
+        monitorBoxes = monitorLayout();
         scroll->setScroll({0, 0});
         scroll->rebuild()->scrollY(canScroll())->commence();
         scrollOffset = 0;
@@ -275,6 +330,11 @@ class Picker {
             return;
         }
 
+        if (!monitorBoxes.empty()) {
+            buildMonitorLayout();
+            return;
+        }
+
         const bool scrollable = canScroll();
         const size_t columns = std::min(Columns, choices.size());
         const auto rowSize = scrollable ? CDynamicSize{Percent, Absolute, {1.0, RowHeight}}
@@ -288,7 +348,7 @@ class Picker {
             auto row = CRowLayoutBuilder::begin()->size(CDynamicSize{rowSize})->commence();
             const size_t rowEnd = std::min(choices.size(), index + columns);
             for (; index < rowEnd; ++index)
-                row->addChild(makeCard(index, columns));
+                row->addChild(makeCard(index, {Percent, Percent, {1.0 / columns, 1.0}}));
             grid->addChild(row);
             rows.push_back(row);
         }
@@ -301,14 +361,15 @@ class Picker {
         };
     }
 
-    CSharedPointer<IElement> makeCard(size_t index, size_t columns) {
+    CSharedPointer<IElement> makeCard(size_t index, CDynamicSize size) {
         const auto& source = *choices[index];
         const int rounding = backend->getPalette()->m_vars.bigRounding;
-        auto card = CRectangleBuilder::begin()->size({Percent, Percent, {1.0 / columns, 1.0}})
+        auto card = CRectangleBuilder::begin()->size(std::move(size))
             ->rounding(rounding)->borderThickness(2)->borderColor(border(index))
             ->color([this] { return backend->getPalette()->m_colors.base; })->commence();
         card->animateBorderColor(SNoAnimation{});
-        card->setMargin(canScroll() ? 6 : 4);
+        if (monitorBoxes.empty())
+            card->setMargin(canScroll() ? 6 : 4);
         cards.push_back(card);
 
         auto layout = CColumnLayoutBuilder::begin()->size(full())->gap(3)->commence();
@@ -376,11 +437,22 @@ class Picker {
             updateShare();
     }
 
-    void selectAtCursor() {
+    void selectAtCursor(const Vector2D& cursor) {
         // Hyprtoolkit retains the hovered child until the pointer moves again.
-        auto point = window->cursorPos() - layout->posFromParent() - scroll->posFromParent();
+        auto point = cursor - layout->posFromParent() - scroll->posFromParent();
         if (!CBox{Vector2D{}, scroll->size()}.containsPoint(point))
             return;
+        if (monitorCanvas) {
+            point -= monitorCanvas->posFromParent();
+            for (size_t index = 0; index < cards.size(); ++index) {
+                const auto& card = cards[index];
+                if (CBox{card->posFromParent(), card->size()}.containsPoint(point)) {
+                    select(index);
+                    return;
+                }
+            }
+            return;
+        }
         point.y += scrollOffset;
         const size_t columns = std::min(Columns, choices.size());
         for (size_t row = 0; row < rows.size(); ++row) {
@@ -399,7 +471,7 @@ class Picker {
         }
     }
 
-    bool canScroll() const { return choices.size() > CardsBeforeScrolling; }
+    bool canScroll() const { return monitorBoxes.empty() && choices.size() > CardsBeforeScrolling; }
 
     double pendingScroll() {
         return scrollTimer ? scrollTarget : scroll->getCurrentScroll().y;
@@ -467,6 +539,36 @@ class Picker {
         }, nullptr);
     }
 
+    void selectMonitor(int horizontal, int vertical) {
+        if (!selected) {
+            const auto first = std::ranges::min_element(monitorBoxes, {}, [](const CBox& box) {
+                return std::pair{box.y, box.x};
+            });
+            select(first - monitorBoxes.begin());
+            return;
+        }
+
+        const auto& current = monitorBoxes[*selected];
+        const auto origin = current.middle();
+        auto nearest = *selected;
+        double bestDistance = std::numeric_limits<double>::infinity();
+        for (size_t index = 0; index < monitorBoxes.size(); ++index) {
+            const auto& box = monitorBoxes[index];
+            const auto center = box.middle();
+            const auto delta = center - origin;
+            const double forward = horizontal * delta.x + vertical * delta.y;
+            const double halfSpan = horizontal ? (current.w + box.w) / 2 : (current.h + box.h) / 2;
+            if (forward < halfSpan)
+                continue;
+            const double distance = origin.distanceSq(center);
+            if (distance < bestDistance) {
+                nearest = index;
+                bestDistance = distance;
+            }
+        }
+        select(nearest);
+    }
+
     void key(const Input::SKeyboardKeyEvent& event) {
         if (!event.down)
             return;
@@ -486,17 +588,23 @@ class Picker {
         }
         if (choices.empty())
             return;
+        int horizontal = 0;
+        int vertical = 0;
+        switch (event.xkbKeysym) {
+            case XKB_KEY_Left: horizontal = -1; break;
+            case XKB_KEY_Right: horizontal = 1; break;
+            case XKB_KEY_Up: vertical = -1; break;
+            case XKB_KEY_Down: vertical = 1; break;
+            default: return;
+        }
+        if (monitorCanvas) {
+            selectMonitor(horizontal, vertical);
+            return;
+        }
         const double scrollTop = scroll->getCurrentScroll().y;
         const size_t firstVisible = static_cast<size_t>(std::max(0.0, scrollTop + RowGap) / RowPitch) * Columns;
         const auto current = static_cast<int>(selected.value_or(firstVisible));
-        int index = current;
-        switch (event.xkbKeysym) {
-            case XKB_KEY_Left: --index; break;
-            case XKB_KEY_Right: ++index; break;
-            case XKB_KEY_Up: index -= static_cast<int>(Columns); break;
-            case XKB_KEY_Down: index += static_cast<int>(Columns); break;
-            default: return;
-        }
+        const int index = current + horizontal + vertical * static_cast<int>(Columns);
         const size_t next = std::clamp(selected ? index : current, 0, static_cast<int>(choices.size() - 1));
         select(next);
         showSelected(next);
