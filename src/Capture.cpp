@@ -8,7 +8,7 @@
 #include "hyprland-workspace-image-capture-source-v1-client.h"
 
 #include <algorithm>
-#include <cerrno>
+#include <array>
 #include <cairo/cairo.h>
 #include <chrono>
 #include <cmath>
@@ -24,6 +24,13 @@ namespace {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 
+constexpr std::array<uint32_t, 8> Formats{
+    WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888,
+    WL_SHM_FORMAT_ABGR8888, WL_SHM_FORMAT_XBGR8888,
+    WL_SHM_FORMAT_XRGB2101010, WL_SHM_FORMAT_XBGR2101010,
+    WL_SHM_FORMAT_ARGB2101010, WL_SHM_FORMAT_ABGR2101010,
+};
+
 struct Output {
     wl_output* proxy;
     std::string name;
@@ -36,7 +43,6 @@ struct WorkspaceGroup {
 };
 
 struct Window {
-    ext_foreign_toplevel_handle_v1* handle;
     hyprland_toplevel_window_mapping_handle_v1* mapping = nullptr;
     uint64_t address = 0;
 };
@@ -93,7 +99,10 @@ struct Buffer {
         const int thumbWidth = std::max(1, int(std::lround(uprightWidth * scale)));
         const int thumbHeight = std::max(1, int(std::lround(uprightHeight * scale)));
 
-        const auto pixelFormat = format == WL_SHM_FORMAT_ARGB8888 ? CAIRO_FORMAT_ARGB32 : CAIRO_FORMAT_RGB24;
+        const bool alpha = format == WL_SHM_FORMAT_ARGB8888 || format == WL_SHM_FORMAT_ABGR8888;
+        const bool deepColor = format == WL_SHM_FORMAT_XRGB2101010 || format == WL_SHM_FORMAT_XBGR2101010 ||
+                               format == WL_SHM_FORMAT_ARGB2101010 || format == WL_SHM_FORMAT_ABGR2101010;
+        const auto pixelFormat = deepColor ? CAIRO_FORMAT_RGB30 : alpha ? CAIRO_FORMAT_ARGB32 : CAIRO_FORMAT_RGB24;
         auto* input = cairo_image_surface_create_for_data(data, pixelFormat, width, height, width * 4);
         auto* output = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, thumbWidth, thumbHeight);
         auto* context = cairo_create(output);
@@ -107,6 +116,20 @@ struct Buffer {
         cairo_paint(context);
         cairo_destroy(context);
         cairo_surface_destroy(input);
+
+        if (format == WL_SHM_FORMAT_ABGR8888 || format == WL_SHM_FORMAT_XBGR8888 ||
+            format == WL_SHM_FORMAT_XBGR2101010 || format == WL_SHM_FORMAT_ABGR2101010) {
+            cairo_surface_flush(output);
+            auto* pixels = reinterpret_cast<uint32_t*>(cairo_image_surface_get_data(output));
+            const int stride = cairo_image_surface_get_stride(output) / 4;
+            for (int y = 0; pixels && y < thumbHeight; ++y) {
+                for (int x = 0; x < thumbWidth; ++x) {
+                    auto& pixel = pixels[y * stride + x];
+                    pixel = (pixel & 0xFF00FF00) | ((pixel & 0x00FF0000) >> 16) | ((pixel & 0x000000FF) << 16);
+                }
+            }
+            cairo_surface_mark_dirty(output);
+        }
 
         std::vector<uint8_t> png;
         const auto result = cairo_surface_write_to_png_stream(output, [](void* context, const unsigned char* bytes, unsigned int size) {
@@ -128,8 +151,9 @@ struct Preview {
     ext_image_copy_capture_frame_v1* frame = nullptr;
     Buffer buffer;
     uint32_t width = 0, height = 0, transform = 0;
-    bool xrgb = false, argb = false;
-    bool constraintsReady = false, collectFormats = true, changed = false, hasImage = false, unavailable = false;
+    size_t formatIndex = Formats.size(), pendingFormatIndex = Formats.size();
+    std::vector<uint8_t> lastImage;
+    bool constraintsReady = false, changed = false, unavailable = false;
     Clock::time_point next = Clock::now();
     Clock::time_point started = next;
 
@@ -149,14 +173,14 @@ struct Preview {
         session = nullptr;
         buffer.reset();
         constraintsReady = false;
-        collectFormats = true;
-        xrgb = argb = false;
-        hasImage = false;
+        formatIndex = pendingFormatIndex = Formats.size();
+        lastImage.clear();
     }
 
     void missing() {
         if (!unavailable) {
             unavailable = true;
+            lastImage.clear();
             image({});
         }
     }
@@ -172,20 +196,15 @@ struct Preview {
             },
             .shm_format = [](void* data, auto*, uint32_t format) {
                 auto& self = *static_cast<Preview*>(data);
-                if (self.collectFormats) {
-                    self.xrgb = self.argb = false;
-                    self.collectFormats = false;
-                }
-                self.xrgb |= format == WL_SHM_FORMAT_XRGB8888;
-                self.argb |= format == WL_SHM_FORMAT_ARGB8888;
+                const auto match = std::ranges::find(Formats, format);
+                self.pendingFormatIndex = std::min(self.pendingFormatIndex, static_cast<size_t>(match - Formats.begin()));
             },
             .dmabuf_device = [](void*, auto*, wl_array*) {},
             .dmabuf_format = [](void*, auto*, uint32_t, wl_array*) {},
             .done = [](void* data, auto*) {
                 auto& self = *static_cast<Preview*>(data);
-                if (self.collectFormats)
-                    self.xrgb = self.argb = false;
-                self.collectFormats = true;
+                self.formatIndex = self.pendingFormatIndex;
+                self.pendingFormatIndex = Formats.size();
                 self.constraintsReady = true;
             },
             .stopped = [](void* data, auto*) {
@@ -201,15 +220,19 @@ struct Preview {
     void request(wl_shm* shm) {
         if (!constraintsReady || frame)
             return;
-        const uint32_t format = argb ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888;
+        if (formatIndex == Formats.size()) {
+            missing();
+            return;
+        }
+        const uint32_t format = Formats[formatIndex];
         const bool needsBuffer = !buffer.proxy || buffer.width != int(width) || buffer.height != int(height) || buffer.format != format;
-        if ((!xrgb && !argb) || (needsBuffer && !buffer.allocate(shm, width, height, format))) {
+        if (needsBuffer && !buffer.allocate(shm, width, height, format)) {
             missing();
             next = Clock::now() + 1s;
             return;
         }
 
-        changed = !hasImage || needsBuffer;
+        changed = lastImage.empty() || needsBuffer;
         frame = ext_image_copy_capture_session_v1_create_frame(session);
         static constexpr ext_image_copy_capture_frame_v1_listener listener{
             .transform = [](void* data, auto*, uint32_t value) {
@@ -224,11 +247,15 @@ struct Preview {
             .ready = [](void* data, auto*) {
                 auto& self = *static_cast<Preview*>(data);
                 self.finishFrame();
-                if (self.changed) {
-                    auto png = self.buffer.thumbnail(self.transform);
-                    self.hasImage = !png.empty();
-                    self.unavailable = !self.hasImage;
-                    self.image(std::move(png));
+                if (!self.changed)
+                    return;
+                auto png = self.buffer.thumbnail(self.transform);
+                if (png.empty())
+                    self.missing();
+                else if (png != self.lastImage) {
+                    self.lastImage = std::move(png);
+                    self.unavailable = false;
+                    self.image(self.lastImage);
                 }
             },
             .failed = [](void* data, auto*, uint32_t reason) {
@@ -286,7 +313,7 @@ struct Capture::Connection {
     }
 
     void addWindow(ext_foreign_toplevel_handle_v1* handle) {
-        windows.try_emplace(handle, Window{handle});
+        windows.try_emplace(handle);
         static constexpr ext_foreign_toplevel_handle_v1_listener listener{
             .closed = [](void* data, auto* handle) {
                 auto& windows = static_cast<Connection*>(data)->windows;
@@ -512,7 +539,7 @@ void Capture::tick() {
             if (preview->session && fd() >= 0)
                 preview->request(connection->shm);
         }
-        if (!preview->hasImage && now - preview->started > 2s)
+        if (preview->lastImage.empty() && now - preview->started > 2s)
             preview->missing();
     }
     if (fd() >= 0)

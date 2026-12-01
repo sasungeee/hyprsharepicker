@@ -2,7 +2,6 @@
 #include "Portal.hpp"
 
 #include <hyprtoolkit/core/Backend.hpp>
-#include <hyprtoolkit/core/Timer.hpp>
 #include <hyprtoolkit/element/Button.hpp>
 #include <hyprtoolkit/element/Checkbox.hpp>
 #include <hyprtoolkit/element/ColumnLayout.hpp>
@@ -16,10 +15,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <string_view>
+#include <sys/mman.h>
+#include <unistd.h>
 
 namespace {
 using namespace Hyprtoolkit;
@@ -37,12 +40,56 @@ constexpr std::array TabLabels{"Windows", "Monitors", "Workspaces", "Region"};
 
 CDynamicSize full() { return {Percent, Percent, {1, 1}}; }
 
+class PreviewFile {
+  public:
+    ~PreviewFile() {
+        if (fd >= 0)
+            close(fd);
+    }
+
+    PreviewFile() = default;
+    PreviewFile(const PreviewFile&) = delete;
+    PreviewFile& operator=(const PreviewFile&) = delete;
+
+    std::string update(const std::vector<uint8_t>& png) {
+        if (fd < 0)
+            fd = memfd_create("hyprsharepicker-thumbnail", MFD_CLOEXEC);
+        if (fd < 0 || ftruncate(fd, png.size()) < 0)
+            return {};
+        for (size_t offset = 0; offset < png.size();) {
+            const auto count = pwrite(fd, png.data() + offset, png.size() - offset, offset);
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count <= 0)
+                return {};
+            offset += count;
+        }
+
+        // Hyprtoolkit 0.7 caches embedded images by their allocation address.
+        // Give each update a distinct path to the same in-memory file instead.
+        static uint64_t revision = 0;
+        std::string path = "/proc/self/fd/";
+        for (uint64_t version = ++revision; version; version >>= 1)
+            path += version & 1 ? "./" : "/";
+        return path + std::to_string(fd);
+    }
+
+  private:
+    int fd = -1;
+};
+
 class Picker {
   public:
     Picker(CSharedPointer<IBackend> backend, bool remember) : backend(std::move(backend)), rememberByDefault(remember) {}
 
     bool open() {
         sources = launchedByPortal() ? portalSources() : capture.desktopSources();
+        if (launchedByPortal() && !std::getenv("XDPH_OUTPUT_SHARING_LIST")) {
+            // Older portal versions discover monitors in the picker itself.
+            for (auto& source : capture.desktopSources())
+                if (source.kind == Kind::Screen)
+                    sources.push_back(std::move(source));
+        }
         if (std::ranges::none_of(sources, [](const Source& source) { return source.kind == Kind::Window; }))
             tab = 1;
         window = CWindowBuilder::begin()
@@ -63,10 +110,7 @@ class Picker {
                 if (!capture.dispatch())
                     backend->removeFd(fd);
             });
-        backend->addTimer(40ms, [this](auto timer, void*) {
-            capture.tick();
-            timer->updateTimeout(40ms);
-        }, nullptr);
+        schedulePreviews();
         window->open();
         return true;
     }
@@ -85,12 +129,18 @@ class Picker {
     std::vector<Source> sources;
     std::vector<const Source*> choices;
     std::vector<CSharedPointer<CRectangleElement>> cards;
-    CSharedPointer<CTextElement> regionLabel;
     std::optional<size_t> selected;
     size_t tab = 0;
     size_t page = 0;
     bool choosingRegion = false;
     std::string region;
+
+    void schedulePreviews() {
+        backend->addTimer(40ms, [this](auto, void*) {
+            capture.tick();
+            schedulePreviews();
+        }, nullptr);
+    }
 
     CSharedPointer<CTextElement> text(std::string label, CFontSize size = {CFontSize::HT_FONT_TEXT}) {
         return CTextBuilder::begin()->text(std::move(label))->fontSize(std::move(size))
@@ -165,14 +215,12 @@ class Picker {
         if (Tabs[tab] == Kind::Region) {
             auto panel = CColumnLayoutBuilder::begin()->size({Auto, Auto, {1, 1}})->gap(12)->commence();
             center(panel);
-            regionLabel = text(region.empty() ? "Drag over the part of the screen you want to share." : "Region selected");
-            panel->addChild(regionLabel);
+            panel->addChild(text(region.empty() ? "Drag over the part of the screen you want to share." : "Region selected"));
             panel->addChild(CButtonBuilder::begin()->label(region.empty() ? "Choose region…" : "Choose another region…")
                 ->onMainClick([this](auto) { chooseRegion(); })->commence());
             content->addChild(panel);
             return;
         }
-        regionLabel.reset();
         if (choices.empty()) {
             constexpr std::array messages{"No shareable windows", "No shareable monitors", "No shareable workspaces"};
             auto label = text(messages[tab]);
@@ -184,14 +232,16 @@ class Picker {
         auto layout = CColumnLayoutBuilder::begin()->size(full())->gap(8)->commence();
         content->addChild(layout);
         const size_t end = std::min(choices.size(), (page + 1) * PageSize);
+        const size_t columns = std::min(Columns, end - page * PageSize);
+        const bool twoRows = end - page * PageSize > Columns;
         auto grid = CColumnLayoutBuilder::begin()->size({Percent, Absolute, {1, 1}})->gap(8)->commence();
         grid->setGrow(true);
         layout->addChild(grid);
         for (size_t index = page * PageSize; index < end;) {
-            auto row = CRowLayoutBuilder::begin()->size({Percent, Percent, {1.0, 0.48}})->commence();
-            const size_t rowEnd = std::min(end, index + Columns);
+            auto row = CRowLayoutBuilder::begin()->size({Percent, Percent, {1.0, twoRows ? 0.48 : 1.0}})->commence();
+            const size_t rowEnd = std::min(end, index + columns);
             for (; index < rowEnd; ++index)
-                row->addChild(makeCard(index));
+                row->addChild(makeCard(index, columns));
             grid->addChild(row);
         }
 
@@ -213,10 +263,10 @@ class Picker {
         };
     }
 
-    CSharedPointer<IElement> makeCard(size_t index) {
+    CSharedPointer<IElement> makeCard(size_t index, size_t columns) {
         const auto& source = *choices[index];
         const int rounding = backend->getPalette()->m_vars.bigRounding;
-        auto card = CRectangleBuilder::begin()->size({Percent, Percent, {1.0 / Columns, 1.0}})
+        auto card = CRectangleBuilder::begin()->size({Percent, Percent, {1.0 / columns, 1.0}})
             ->rounding(rounding)->borderThickness(2)->borderColor(border(index))
             ->color([this] { return backend->getPalette()->m_colors.base; })->commence();
         card->setMargin(4);
@@ -242,8 +292,9 @@ class Picker {
 
         auto image = CImageBuilder::begin()->size(full())->fitMode(IMAGE_FIT_MODE_CONTAIN)
             ->rounding(backend->getPalette()->m_vars.smallRounding)->sync(true)->commence();
-        capture.watch(source, [preview, status, image, showing = false](std::vector<uint8_t> png) mutable {
-            if (png.empty()) {
+        capture.watch(source, [preview, status, image, file = std::make_shared<PreviewFile>(), showing = false](const std::vector<uint8_t>& png) mutable {
+            auto path = png.empty() ? std::string{} : file->update(png);
+            if (path.empty()) {
                 if (showing) {
                     preview->removeChild(image);
                     preview->addChild(status);
@@ -252,7 +303,7 @@ class Picker {
                 showing = false;
                 return;
             }
-            image->rebuild()->data(std::move(png))->commence();
+            image->rebuild()->path(std::move(path))->commence();
             if (!showing) {
                 preview->removeChild(status);
                 preview->addChild(image);
@@ -270,7 +321,7 @@ class Picker {
 
     void updateShare() {
         const auto enabled = Tabs[tab] == Kind::Region ? !region.empty() : selected.has_value();
-        share->rebuild()->enabled(enabled)->commence();
+        share->rebuild()->enabled(enabled)->accent(enabled)->commence();
     }
 
     void setPage(size_t index) {
@@ -332,8 +383,8 @@ class Picker {
         switch (event.xkbKeysym) {
             case XKB_KEY_Left: --index; break;
             case XKB_KEY_Right: ++index; break;
-            case XKB_KEY_Up: index -= Columns; break;
-            case XKB_KEY_Down: index += Columns; break;
+            case XKB_KEY_Up: index -= static_cast<int>(Columns); break;
+            case XKB_KEY_Down: index += static_cast<int>(Columns); break;
             default: return;
         }
         select(selected ? std::clamp(index, 0, static_cast<int>(choices.size() - 1)) : current);
@@ -347,6 +398,7 @@ class Picker {
             result = std::string("[SELECTION]") + (remember->state() ? "r/" : "/") + selection;
         }
         capture.clear();
+        window->close();
         backend->destroy();
     }
 };
@@ -367,7 +419,11 @@ int main(int argc, char** argv) {
         remember = true;
     }
 
-    auto backend = Hyprtoolkit::IBackend::create();
+    Hyprutils::CLI::CLogger logger;
+    logger.setEnableStdout(false);
+    Hyprtoolkit::IBackend::SBackendCreationData backendData;
+    backendData.pLogConnection = Hyprutils::Memory::makeShared<Hyprutils::CLI::CLoggerConnection>(logger);
+    auto backend = Hyprtoolkit::IBackend::createWithData(backendData);
     if (!backend) {
         std::cerr << "[XDPH_PICKER_ERROR] Could not initialize Hyprtoolkit\n";
         return 1;

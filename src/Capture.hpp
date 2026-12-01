@@ -8,7 +8,7 @@
 namespace picker {
 class Capture {
   public:
-    using ImageCallback = std::function<void(std::vector<uint8_t>)>;
+    using ImageCallback = std::function<void(const std::vector<uint8_t>&)>;
 
     Capture();
     ~Capture();

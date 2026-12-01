@@ -7,7 +7,6 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
-#include <limits>
 #include <optional>
 #include <spawn.h>
 #include <string_view>
@@ -33,6 +32,8 @@ std::optional<std::string_view> take(std::string_view& text, std::string_view de
 }
 
 std::optional<uint64_t> number(std::string_view text) {
+    if (text.empty())
+        return std::nullopt;
     uint64_t value;
     const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
     if (ec == std::errc{} && end == text.data() + text.size())
@@ -66,7 +67,7 @@ void readWindows(std::vector<Source>& sources) {
         uint64_t address = 0;
         const auto nextWindow = list.find("[HC>]");
         const auto nextAddress = list.find("[HA>]");
-        if (nextAddress < nextWindow || (nextAddress != list.npos && nextWindow == list.npos)) {
+        if (nextAddress < nextWindow) {
             if (const auto value = take(list, "[HA>]"))
                 address = number(*value).value_or(0);
         }
