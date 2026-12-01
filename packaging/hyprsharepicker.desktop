@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Hyprsharepicker
+Comment=Select a window, monitor, workspace or region to share
+Exec=hyprsharepicker
+Icon=hyprsharepicker
+Categories=Utility;
+Terminal=false
+NoDisplay=true

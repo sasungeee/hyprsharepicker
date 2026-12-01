@@ -2,6 +2,7 @@
 #include "Portal.hpp"
 
 #include <hyprtoolkit/core/Backend.hpp>
+#include <hyprtoolkit/core/Timer.hpp>
 #include <hyprtoolkit/element/Button.hpp>
 #include <hyprtoolkit/element/Checkbox.hpp>
 #include <hyprtoolkit/element/ColumnLayout.hpp>
@@ -9,6 +10,7 @@
 #include <hyprtoolkit/element/Null.hpp>
 #include <hyprtoolkit/element/Rectangle.hpp>
 #include <hyprtoolkit/element/RowLayout.hpp>
+#include <hyprtoolkit/element/ScrollArea.hpp>
 #include <hyprtoolkit/element/Text.hpp>
 #include <hyprtoolkit/window/Window.hpp>
 #include <xkbcommon/xkbcommon-keysyms.h>
@@ -16,29 +18,49 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <string_view>
 #include <sys/mman.h>
+#include <tuple>
 #include <unistd.h>
 
 namespace {
 using namespace Hyprtoolkit;
+using namespace Hyprutils::Math;
 using namespace Hyprutils::Memory;
 using namespace picker;
 using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
 
 constexpr auto Absolute = CDynamicSize::HT_SIZE_ABSOLUTE;
 constexpr auto Percent = CDynamicSize::HT_SIZE_PERCENT;
 constexpr auto Auto = CDynamicSize::HT_SIZE_AUTO;
 constexpr size_t Columns = 3;
-constexpr size_t PageSize = Columns * 2;
+constexpr size_t CardsBeforeScrolling = Columns * 2;
+constexpr double RowHeight = 160;
+constexpr size_t RowGap = 8;
+constexpr double RowPitch = RowHeight + RowGap;
+constexpr auto PreviewInterval = 33'333'333ns;
+constexpr auto ScrollInterval = 8ms;
+constexpr auto ScrollSmoothing = std::chrono::duration<double>(40ms);
 constexpr std::array Tabs{Kind::Window, Kind::Screen, Kind::Workspace, Kind::Region};
 constexpr std::array TabLabels{"Windows", "Monitors", "Workspaces", "Region"};
+constexpr size_t MonitorTab = std::ranges::find(Tabs, Kind::Screen) - Tabs.begin();
 
 CDynamicSize full() { return {Percent, Percent, {1, 1}}; }
+
+auto workspaceOrder(const Source* source) {
+    const std::string_view name = source->name;
+    uint64_t number = 0;
+    const auto [end, error] = std::from_chars(name.data(), name.data() + name.size(), number);
+    const bool numbered = error == std::errc{} && end == name.data() + name.size();
+    return std::tuple{!numbered, numbered ? number : 0, name};
+}
 
 class PreviewFile {
   public:
@@ -90,8 +112,6 @@ class Picker {
                 if (source.kind == Kind::Screen)
                     sources.push_back(std::move(source));
         }
-        if (std::ranges::none_of(sources, [](const Source& source) { return source.kind == Kind::Window; }))
-            tab = 1;
         window = CWindowBuilder::begin()
             ->type(HT_WINDOW_TOPLEVEL)
             ->appTitle("Select what to share")
@@ -105,6 +125,12 @@ class Picker {
         build();
         window->m_events.closeRequest.listenStatic([this] { finish(false); });
         window->m_events.keyboardKey.listenStatic([this](const Input::SKeyboardKeyEvent& event) { key(event); });
+        window->m_events.mouseButton.listenStatic([this](Input::eMouseButton button, bool down) {
+            if (button == Input::MOUSE_BUTTON_LEFT && down) {
+                stopScrolling();
+                selectAtCursor();
+            }
+        });
         if (const int fd = capture.fd(); fd >= 0)
             backend->addFd(fd, [this, fd] {
                 if (!capture.dispatch())
@@ -122,21 +148,26 @@ class Picker {
     bool rememberByDefault;
     Capture capture;
     CSharedPointer<IWindow> window;
-    CSharedPointer<IElement> content;
+    CSharedPointer<CColumnLayoutElement> layout;
+    CSharedPointer<CScrollAreaElement> scroll;
+    CAtomicSharedPointer<CTimer> scrollTimer;
+    Clock::time_point lastScrollTick;
+    double scrollTarget = 0;
+    double scrollOffset = 0;
     CSharedPointer<CCheckboxElement> remember;
     CSharedPointer<CButtonElement> share;
     std::array<CSharedPointer<CButtonElement>, Tabs.size()> tabs;
     std::vector<Source> sources;
     std::vector<const Source*> choices;
+    std::vector<CSharedPointer<CRowLayoutElement>> rows;
     std::vector<CSharedPointer<CRectangleElement>> cards;
     std::optional<size_t> selected;
-    size_t tab = 0;
-    size_t page = 0;
+    size_t tab = MonitorTab;
     bool choosingRegion = false;
     std::string region;
 
     void schedulePreviews() {
-        backend->addTimer(40ms, [this](auto, void*) {
+        backend->addTimer(PreviewInterval, [this](auto, void*) {
             capture.tick();
             schedulePreviews();
         }, nullptr);
@@ -151,7 +182,7 @@ class Picker {
         auto background = CRectangleBuilder::begin()->size(full())
             ->color([this] { return backend->getPalette()->m_colors.background; })->commence();
         window->m_rootElement->addChild(background);
-        auto layout = CColumnLayoutBuilder::begin()->size(full())->gap(12)->commence();
+        layout = CColumnLayoutBuilder::begin()->size(full())->gap(12)->commence();
         layout->setMargin(16);
         background->addChild(layout);
         layout->addChild(text("Select what to share", {CFontSize::HT_FONT_H1}));
@@ -159,14 +190,20 @@ class Picker {
         auto tabRow = CRowLayoutBuilder::begin()->size({Percent, Absolute, {1, 34}})->commence();
         for (size_t i = 0; i < tabs.size(); ++i) {
             tabs[i] = CButtonBuilder::begin()->label(TabLabels[i])->size({Percent, Percent, {0.25, 1.0}})
-                ->onMainClick([this, i](auto) { changeTab(i); })->commence();
+                ->accent(i == tab)->onMainClick([this, i](auto) { changeTab(i); })->commence();
             tabRow->addChild(tabs[i]);
         }
         layout->addChild(tabRow);
 
-        content = CNullBuilder::begin()->size({Percent, Absolute, {1, 1}})->commence();
-        content->setGrow(true);
-        layout->addChild(content);
+        scroll = CScrollAreaBuilder::begin()->size({Percent, Absolute, {1, 1}})
+            ->blockUserScroll(true)->showScrollbar(true)->commence();
+        scroll->setGrow(true);
+        scroll->setReceivesMouse(true);
+        scroll->setMouseAxis([this](Input::eAxisAxis axis, float delta) {
+            if (canScroll() && axis == Input::AXIS_AXIS_VERTICAL && delta != 0)
+                scrollTo(pendingScroll() + delta);
+        });
+        layout->addChild(scroll);
 
         auto footer = CRowLayoutBuilder::begin()->size({Percent, Absolute, {1, 34}})->gap(8)->commence();
         remember = CCheckboxBuilder::begin()->toggled(rememberByDefault)->commence();
@@ -190,16 +227,20 @@ class Picker {
     }
 
     void changeTab(size_t index) {
+        const size_t previous = tab;
         tab = index;
-        page = 0;
         selected.reset();
         choices.clear();
         for (const auto& source : sources)
             if (source.kind == Tabs[tab])
                 choices.push_back(&source);
-        for (size_t i = 0; i < tabs.size(); ++i)
-            tabs[i]->rebuild()->accent(i == tab)->commence();
-        buildPage();
+        if (Tabs[tab] == Kind::Workspace)
+            std::ranges::stable_sort(choices, {}, workspaceOrder);
+        if (previous != tab) {
+            tabs[previous]->rebuild()->accent(false)->commence();
+            tabs[tab]->rebuild()->accent(true)->commence();
+        }
+        buildChoices();
     }
 
     void center(const CSharedPointer<IElement>& element) {
@@ -207,9 +248,14 @@ class Picker {
         element->setPositionFlag(IElement::HT_POSITION_FLAG_CENTER, true);
     }
 
-    void buildPage() {
+    void buildChoices() {
+        stopScrolling();
         capture.clear();
-        content->clearChildren();
+        scroll->clearChildren();
+        scroll->setScroll({0, 0});
+        scroll->rebuild()->scrollY(canScroll())->commence();
+        scrollOffset = 0;
+        rows.clear();
         cards.clear();
         updateShare();
         if (Tabs[tab] == Kind::Region) {
@@ -218,41 +264,33 @@ class Picker {
             panel->addChild(text(region.empty() ? "Drag over the part of the screen you want to share." : "Region selected"));
             panel->addChild(CButtonBuilder::begin()->label(region.empty() ? "Choose region…" : "Choose another region…")
                 ->onMainClick([this](auto) { chooseRegion(); })->commence());
-            content->addChild(panel);
+            scroll->addChild(panel);
             return;
         }
         if (choices.empty()) {
             constexpr std::array messages{"No shareable windows", "No shareable monitors", "No shareable workspaces"};
             auto label = text(messages[tab]);
             center(label);
-            content->addChild(label);
+            scroll->addChild(label);
             return;
         }
 
-        auto layout = CColumnLayoutBuilder::begin()->size(full())->gap(8)->commence();
-        content->addChild(layout);
-        const size_t end = std::min(choices.size(), (page + 1) * PageSize);
-        const size_t columns = std::min(Columns, end - page * PageSize);
-        const bool twoRows = end - page * PageSize > Columns;
-        auto grid = CColumnLayoutBuilder::begin()->size({Percent, Absolute, {1, 1}})->gap(8)->commence();
-        grid->setGrow(true);
-        layout->addChild(grid);
-        for (size_t index = page * PageSize; index < end;) {
-            auto row = CRowLayoutBuilder::begin()->size({Percent, Percent, {1.0, twoRows ? 0.48 : 1.0}})->commence();
-            const size_t rowEnd = std::min(end, index + columns);
+        const bool scrollable = canScroll();
+        const size_t columns = std::min(Columns, choices.size());
+        const auto rowSize = scrollable ? CDynamicSize{Percent, Absolute, {1.0, RowHeight}}
+                                       : CDynamicSize{Percent, Percent, {1.0, choices.size() > Columns ? 0.48 : 1.0}};
+        auto grid = CColumnLayoutBuilder::begin()
+            ->size(scrollable ? CDynamicSize{Percent, Auto, {1, 1}} : full())->gap(RowGap)->commence();
+        if (scrollable)
+            grid->setRepositioned([this] { scrollOffset = std::round(scroll->getCurrentScroll().y); });
+        scroll->addChild(grid);
+        for (size_t index = 0; index < choices.size();) {
+            auto row = CRowLayoutBuilder::begin()->size(CDynamicSize{rowSize})->commence();
+            const size_t rowEnd = std::min(choices.size(), index + columns);
             for (; index < rowEnd; ++index)
                 row->addChild(makeCard(index, columns));
             grid->addChild(row);
-        }
-
-        if (choices.size() > PageSize) {
-            auto navigation = CRowLayoutBuilder::begin()->size({Percent, Absolute, {1, 28}})->gap(8)->commence();
-            navigation->addChild(CButtonBuilder::begin()->label("Previous")->enabled(page > 0)
-                ->onMainClick([this](auto) { setPage(page - 1); })->commence());
-            navigation->addChild(text(std::to_string(page + 1) + " / " + std::to_string((choices.size() + PageSize - 1) / PageSize)));
-            navigation->addChild(CButtonBuilder::begin()->label("Next")->enabled(end < choices.size())
-                ->onMainClick([this](auto) { setPage(page + 1); })->commence());
-            layout->addChild(navigation);
+            rows.push_back(row);
         }
     }
 
@@ -269,7 +307,8 @@ class Picker {
         auto card = CRectangleBuilder::begin()->size({Percent, Percent, {1.0 / columns, 1.0}})
             ->rounding(rounding)->borderThickness(2)->borderColor(border(index))
             ->color([this] { return backend->getPalette()->m_colors.base; })->commence();
-        card->setMargin(4);
+        card->animateBorderColor(SNoAnimation{});
+        card->setMargin(canScroll() ? 6 : 4);
         cards.push_back(card);
 
         auto layout = CColumnLayoutBuilder::begin()->size(full())->gap(3)->commence();
@@ -280,11 +319,6 @@ class Picker {
             ->rounding(backend->getPalette()->m_vars.smallRounding)
             ->color([this] { return backend->getPalette()->m_colors.background; })->commence();
         preview->setGrow(true);
-        preview->setReceivesMouse(true);
-        preview->setMouseButton([this, index](auto button, bool down) {
-            if (button == Input::MOUSE_BUTTON_LEFT && !down)
-                select(index);
-        });
         layout->addChild(preview);
         auto status = text("Loading preview…", {CFontSize::HT_FONT_SMALL});
         center(status);
@@ -292,7 +326,7 @@ class Picker {
 
         auto image = CImageBuilder::begin()->size(full())->fitMode(IMAGE_FIT_MODE_CONTAIN)
             ->rounding(backend->getPalette()->m_vars.smallRounding)->sync(true)->commence();
-        capture.watch(source, [preview, status, image, file = std::make_shared<PreviewFile>(), showing = false](const std::vector<uint8_t>& png) mutable {
+        auto updateImage = [preview, status, image, file = std::make_shared<PreviewFile>(), showing = false](const std::vector<uint8_t>& png) mutable {
             auto path = png.empty() ? std::string{} : file->update(png);
             if (path.empty()) {
                 if (showing) {
@@ -309,11 +343,17 @@ class Picker {
                 preview->addChild(image);
                 showing = true;
             }
+        };
+        capture.watch(source, std::move(updateImage), [this, rowTop = (index / Columns) * RowPitch] {
+            if (!canScroll())
+                return true;
+            const double top = scroll->getCurrentScroll().y;
+            const double height = scroll->size().y;
+            return height > 0 && rowTop < top + height && rowTop + RowHeight > top;
         });
 
         auto label = CButtonBuilder::begin()->label(std::string(source.name))->ellipsize(true)
-            ->noBg(true)->noBorder(true)->size({Percent, Absolute, {1, 27}})
-            ->onMainClick([this, index](auto) { select(index); })->commence();
+            ->noBg(true)->noBorder(true)->size({Percent, Absolute, {1, 27}})->commence();
         label->setTooltip(source.detail.empty() ? std::string(source.name) : source.name + "\n" + source.detail);
         layout->addChild(label);
         return card;
@@ -324,24 +364,92 @@ class Picker {
         share->rebuild()->enabled(enabled)->accent(enabled)->commence();
     }
 
-    void setPage(size_t index) {
-        if (index == page || index * PageSize >= choices.size())
+    void select(size_t index) {
+        const auto previous = selected;
+        if (previous == index)
             return;
-        page = index;
-        selected.reset();
-        buildPage();
+        selected = index;
+        if (previous)
+            cards[*previous]->rebuild()->borderColor(border(*previous))->commence();
+        cards[index]->rebuild()->borderColor(border(index))->commence();
+        if (!previous)
+            updateShare();
     }
 
-    void select(size_t index) {
-        selected = index;
-        if (const auto indexPage = index / PageSize; page != indexPage) {
-            page = indexPage;
-            buildPage();
-        } else {
-            for (size_t i = 0; i < cards.size(); ++i)
-                cards[i]->rebuild()->borderColor(border(page * PageSize + i))->commence();
-            updateShare();
+    void selectAtCursor() {
+        // Hyprtoolkit retains the hovered child until the pointer moves again.
+        auto point = window->cursorPos() - layout->posFromParent() - scroll->posFromParent();
+        if (!CBox{Vector2D{}, scroll->size()}.containsPoint(point))
+            return;
+        point.y += scrollOffset;
+        const size_t columns = std::min(Columns, choices.size());
+        for (size_t row = 0; row < rows.size(); ++row) {
+            const auto local = point - rows[row]->posFromParent();
+            if (!CBox{Vector2D{}, rows[row]->size()}.containsPoint(local))
+                continue;
+            const size_t end = std::min(cards.size(), (row + 1) * columns);
+            for (size_t index = row * columns; index < end; ++index) {
+                const auto& card = cards[index];
+                if (CBox{card->posFromParent(), card->size()}.containsPoint(local)) {
+                    select(index);
+                    return;
+                }
+            }
+            return;
         }
+    }
+
+    bool canScroll() const { return choices.size() > CardsBeforeScrolling; }
+
+    double pendingScroll() {
+        return scrollTimer ? scrollTarget : scroll->getCurrentScroll().y;
+    }
+
+    double clampScroll(double top) {
+        const size_t rows = (choices.size() + Columns - 1) / Columns;
+        const double height = rows * RowPitch - RowGap;
+        return std::clamp(top, 0.0, std::max(0.0, height - scroll->size().y));
+    }
+
+    void scrollTo(double top) {
+        scrollTarget = clampScroll(top);
+        if (!scrollTimer && scrollTarget != scroll->getCurrentScroll().y) {
+            lastScrollTick = Clock::now();
+            scheduleScroll();
+        }
+    }
+
+    void scheduleScroll() {
+        scrollTimer = backend->addTimer(ScrollInterval, [this](auto, void*) {
+            const auto now = Clock::now();
+            const double top = scroll->getCurrentScroll().y;
+            scrollTarget = clampScroll(scrollTarget);
+            const double fraction = 1.0 - std::exp(-(now - lastScrollTick) / ScrollSmoothing);
+            const bool settled = std::abs(scrollTarget - top) < 0.5;
+            const double next = settled ? scrollTarget : std::lerp(top, scrollTarget, fraction);
+            lastScrollTick = now;
+            scroll->setScroll({0.0, next});
+            if (settled || scroll->getCurrentScroll().y == top)
+                scrollTimer.reset();
+            else
+                scheduleScroll();
+        }, nullptr);
+    }
+
+    void stopScrolling() {
+        if (scrollTimer) {
+            scrollTimer->cancel();
+            scrollTimer.reset();
+        }
+    }
+
+    void showSelected(size_t index) {
+        if (!canScroll())
+            return;
+        const double rowTop = (index / Columns) * RowPitch;
+        const double top = pendingScroll();
+        const double minScroll = std::min(rowTop, rowTop + RowHeight - scroll->size().y);
+        scrollTo(std::clamp(top, minScroll, rowTop));
     }
 
     void chooseRegion() {
@@ -354,7 +462,7 @@ class Picker {
             if (!selection.empty())
                 region = std::move(selection);
             choosingRegion = false;
-            buildPage();
+            buildChoices();
             window->open();
         }, nullptr);
     }
@@ -378,7 +486,9 @@ class Picker {
         }
         if (choices.empty())
             return;
-        const auto current = static_cast<int>(selected.value_or(page * PageSize));
+        const double scrollTop = scroll->getCurrentScroll().y;
+        const size_t firstVisible = static_cast<size_t>(std::max(0.0, scrollTop + RowGap) / RowPitch) * Columns;
+        const auto current = static_cast<int>(selected.value_or(firstVisible));
         int index = current;
         switch (event.xkbKeysym) {
             case XKB_KEY_Left: --index; break;
@@ -387,7 +497,9 @@ class Picker {
             case XKB_KEY_Down: index += static_cast<int>(Columns); break;
             default: return;
         }
-        select(selected ? std::clamp(index, 0, static_cast<int>(choices.size() - 1)) : current);
+        const size_t next = std::clamp(selected ? index : current, 0, static_cast<int>(choices.size() - 1));
+        select(next);
+        showSelected(next);
     }
 
     void finish(bool submit) {
@@ -397,6 +509,7 @@ class Picker {
                 return;
             result = std::string("[SELECTION]") + (remember->state() ? "r/" : "/") + selection;
         }
+        stopScrolling();
         capture.clear();
         window->close();
         backend->destroy();

@@ -16,7 +16,7 @@ class Capture {
     bool dispatch();
     void tick();
     void clear();
-    void watch(const Source&, ImageCallback);
+    void watch(const Source&, ImageCallback, std::function<bool()> visible);
     std::vector<Source> desktopSources() const;
 
   private:

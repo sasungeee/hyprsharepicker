@@ -14,6 +14,7 @@
 #include <cmath>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <sys/mman.h>
@@ -147,6 +148,7 @@ struct Buffer {
 struct Preview {
     Source choice;
     Capture::ImageCallback image;
+    std::function<bool()> visible;
     ext_image_copy_capture_session_v1* session = nullptr;
     ext_image_copy_capture_frame_v1* frame = nullptr;
     Buffer buffer;
@@ -154,10 +156,11 @@ struct Preview {
     size_t formatIndex = Formats.size(), pendingFormatIndex = Formats.size();
     std::vector<uint8_t> lastImage;
     bool constraintsReady = false, changed = false, unavailable = false;
-    Clock::time_point next = Clock::now();
-    Clock::time_point started = next;
+    Clock::time_point retryAt{};
+    std::optional<Clock::time_point> started;
 
-    Preview(const Source& source, Capture::ImageCallback callback) : choice(source), image(std::move(callback)) {}
+    Preview(const Source& source, Capture::ImageCallback callback, std::function<bool()> visible)
+        : choice(source), image(std::move(callback)), visible(std::move(visible)) {}
     ~Preview() { reset(); }
 
     void finishFrame() {
@@ -211,7 +214,7 @@ struct Preview {
                 auto& self = *static_cast<Preview*>(data);
                 self.reset();
                 self.missing();
-                self.next = Clock::now() + 1s;
+                self.retryAt = Clock::now() + 1s;
             },
         };
         ext_image_copy_capture_session_v1_add_listener(session, &listener, this);
@@ -228,7 +231,7 @@ struct Preview {
         const bool needsBuffer = !buffer.proxy || buffer.width != int(width) || buffer.height != int(height) || buffer.format != format;
         if (needsBuffer && !buffer.allocate(shm, width, height, format)) {
             missing();
-            next = Clock::now() + 1s;
+            retryAt = Clock::now() + 1s;
             return;
         }
 
@@ -263,7 +266,7 @@ struct Preview {
                 self.finishFrame();
                 if (reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS)
                     self.buffer.reset();
-                self.next = Clock::now() + 400ms;
+                self.retryAt = Clock::now() + 400ms;
             },
         };
         ext_image_copy_capture_frame_v1_add_listener(frame, &listener, this);
@@ -271,7 +274,6 @@ struct Preview {
         if (needsBuffer)
             ext_image_copy_capture_frame_v1_damage_buffer(frame, 0, 0, width, height);
         ext_image_copy_capture_frame_v1_capture(frame);
-        next = Clock::now() + 200ms;
     }
 };
 }
@@ -528,28 +530,38 @@ bool Capture::dispatch() {
 
 void Capture::tick() {
     const auto now = Clock::now();
+    const bool connected = fd() >= 0;
     for (auto& preview : connection->previews) {
-        if (now >= preview->next) {
-            if (!preview->session && fd() >= 0) {
+        if (!preview->visible()) {
+            if (preview->started) {
+                preview->reset();
+                preview->started.reset();
+            }
+            continue;
+        }
+        if (!preview->started)
+            preview->started = now;
+        if (connected && now >= preview->retryAt) {
+            if (!preview->session) {
                 if (auto* source = connection->source(preview->choice))
                     preview->start(connection->copy, source);
                 else
-                    preview->next = now + 400ms;
+                    preview->retryAt = now + 400ms;
             }
-            if (preview->session && fd() >= 0)
+            if (preview->session)
                 preview->request(connection->shm);
         }
-        if (preview->lastImage.empty() && now - preview->started > 2s)
+        if (preview->lastImage.empty() && now - *preview->started > 2s)
             preview->missing();
     }
-    if (fd() >= 0)
+    if (connected)
         wl_display_flush(connection->display);
 }
 
 void Capture::clear() { connection->previews.clear(); }
 
-void Capture::watch(const Source& source, ImageCallback callback) {
-    connection->previews.push_back(std::make_unique<Preview>(source, std::move(callback)));
+void Capture::watch(const Source& source, ImageCallback callback, std::function<bool()> visible) {
+    connection->previews.push_back(std::make_unique<Preview>(source, std::move(callback), std::move(visible)));
 }
 
 std::vector<Source> Capture::desktopSources() const {
